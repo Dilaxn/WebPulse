@@ -19,6 +19,7 @@ const rateLimit = require('express-rate-limit');
 const path = require('path');
 
 const connectDB = require('./config/db');
+const mongoose = require('mongoose');
 const scheduler = require('./services/schedulerService');
 
 const app = express();
@@ -63,8 +64,17 @@ app.use('/api/notifications', require('./routes/notifications'));
 app.use('/api/stats', require('./routes/stats'));
 
 // Health check
-app.get('/api/health', (req, res) => {
+app.get('/api/health', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const start = performance.now();
+  try {
+    if (mongoose.connection.readyState !== 1) throw new Error('Disconnected');
+    await mongoose.connection.db.admin().ping({ maxTimeMS: 2000 });
+  } catch {
+    return res.status(503).json({ status: 'down' });
+  }
   res.json({
+    dbMs: Math.round(performance.now() - start),
     status: 'ok',
     uptime: process.uptime(),
     activeJobs: scheduler.getActiveJobCount(),

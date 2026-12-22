@@ -24,45 +24,95 @@ jobs:
             ${{ env.IMAGE }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
-  deploy:
-    runs-on: ubuntu-24.04-arm
-    needs: build
-    env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_DEPLOY_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_DEPLOY_KEY_SECRET }}
-      AWS_DEFAULT_REGION: ap-south-1
-      SG_ID: sg-09c36ce8067f2b51d
-    steps:
-      - name: Open SSH for runner
-        run: |
-          RUNNER_IP=$(curl -s https://checkip.amazonaws.com)
-          echo "RUNNER_IP=$RUNNER_IP" >> $GITHUB_ENV
-          aws ec2 authorize-security-group-ingress \
-            --group-id $SG_ID --protocol tcp --port 22 --cidr $RUNNER_IP/32 || true
 
-      - uses: appleboy/ssh-action@v1
+  deploy:
+    needs: build
+    if: ${{ always() && !cancelled() && (needs.build.result == 'success') }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    env:
+      TAG: ${{ github.sha }}
+    steps:
+      - name: Check image tag
+        run: '[[ "$TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]'
+      - name: Allow SSH for this runner
+        id: ssh
+        if: ${{ vars.EC2_SECURITY_GROUP_ID != '' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_DEPLOY_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_DEPLOY_KEY_SECRET }}
+          AWS_DEFAULT_REGION: ${{ vars.EC2_REGION || 'ap-south-1' }}
+          SG_ID: ${{ vars.EC2_SECURITY_GROUP_ID }}
+        run: |
+          RUNNER_IP=$(curl -fsS --max-time 15 https://checkip.amazonaws.com)
+          python3 -c 'import sys,ipaddress; ipaddress.IPv4Address(sys.argv[1])' "$RUNNER_IP"
+          if rule=$(aws ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol tcp --port 22 --cidr "$RUNNER_IP/32" --query 'SecurityGroupRules[0].SecurityGroupRuleId' --output text 2>ssh-error.txt); then
+            echo "rule_id=$rule" >> "$GITHUB_OUTPUT"
+          elif ! grep -q 'InvalidPermission.Duplicate' ssh-error.txt; then
+            cat ssh-error.txt >&2
+            exit 1
+          fi
+      - name: Deploy exact image and check readiness
+        uses: appleboy/ssh-action@v1
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+          IMAGE_NAME: ${{ env.IMAGE }}
+          IMAGE_TAG: ${{ env.TAG }}
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ec2-user
           key: ${{ secrets.EC2_SSH_KEY }}
+          fingerprint: ${{ secrets.EC2_HOST_FINGERPRINT }}
+          envs: IMAGE_TAG,IMAGE_NAME,GHCR_USER,GHCR_TOKEN
+          command_timeout: 10m
           script: |
+            set -eu
             cd /opt/paas
-            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-            docker compose pull webpulse
-            docker compose up -d webpulse
-            docker image prune -f
+            export DOCKER_CONFIG
+            DOCKER_CONFIG=$(mktemp -d)
+            trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            docker pull "$IMAGE_NAME:$IMAGE_TAG"
+            docker tag "$IMAGE_NAME:$IMAGE_TAG" "$IMAGE_NAME:latest"
+            docker compose up -d --no-deps --pull never --wait --wait-timeout 150 webpulse
+            cid=$(docker compose ps -q webpulse)
+            test -n "$cid"
+            test "$(docker inspect -f '{{.Image}}' "$cid")" = "$(docker image inspect -f '{{.Id}}' "$IMAGE_NAME:$IMAGE_TAG")"
+            docker exec "$cid" node -e "fetch('http://127.0.0.1:3005/api/health',{signal:AbortSignal.timeout(8000)}).then(r=>{if(!r.ok)process.exit(1)})"
+      - name: Remove only the rule added by this run
+        if: ${{ always() && steps.ssh.outputs.rule_id != '' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_DEPLOY_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_DEPLOY_KEY_SECRET }}
+          AWS_DEFAULT_REGION: ${{ vars.EC2_REGION || 'ap-south-1' }}
+          SG_ID: ${{ vars.EC2_SECURITY_GROUP_ID }}
+          RULE_ID: ${{ steps.ssh.outputs.rule_id }}
+        run: aws ec2 revoke-security-group-ingress --group-id "$SG_ID" --security-group-rule-ids "$RULE_ID"
 
-
-      - name: Record deployment
-        if: always()
+  report:
+    name: Report deployment to Jarvis
+    needs: [build, deploy]
+    if: ${{ always() && !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04-arm
+    permissions: {}
+    timeout-minutes: 3
+    env:
+      WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+      RESULT: ${{ needs.deploy.result }}
+      TAG: ${{ github.sha }}
+      TRIGGER: ${{ (github.event_name == 'workflow_dispatch' && 'manual' || 'push') }}
+    steps:
+      - name: Send verified result
         run: |
-          curl -sf -X POST https://ops.dilax.site/api/hooks/deployment \
-            -H "Content-Type: application/json" \
-            -H "x-webhook-secret: ${{ secrets.WEBHOOK_SECRET }}" \
-            -d '{"app":"webpulse","sha":"${{ github.sha }}","status":"success","actor":"${{ github.actor }}","runUrl":"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"}' || true
-
-      - name: Close SSH for runner
-        if: always()
-        run: |
-          aws ec2 revoke-security-group-ingress \
-            --group-id $SG_ID --protocol tcp --port 22 --cidr $RUNNER_IP/32 || true
+          test -n "$WEBHOOK_SECRET" || { echo "::error::WEBHOOK_SECRET is required"; exit 1; }
+          jq -n --arg app 'webpulse' --arg sha "$TAG" --arg actor "$GITHUB_ACTOR" \
+            --arg trigger "$TRIGGER" --arg result "$RESULT" \
+            --arg runUrl "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
+            '{app:$app,sha:$sha,imageTag:$sha,actor:$actor,trigger:$trigger,runUrl:$runUrl,status:(if $result=="success" then (if $trigger=="rollback" then "rolled_back" else "success" end) else "failed" end)}' > deployment.json
+          curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 15 --retry 3 --retry-connrefused \
+            -H 'Content-Type: application/json' -H "x-webhook-secret: $WEBHOOK_SECRET" \
+            --data-binary @deployment.json https://ops.dilax.site/api/hooks/deployment
