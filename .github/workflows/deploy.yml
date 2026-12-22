@@ -2,11 +2,17 @@ name: Build & Deploy
 on:
   push: { branches: [main] }
   workflow_dispatch:
+    inputs:
+      check_access:
+        description: Verify private SSH and Compose access only (no deployment)
+        type: boolean
+        default: false
 concurrency: deploy-webpulse
 env:
   IMAGE: ghcr.io/dilaxn/webpulse
 jobs:
   build:
+    if: ${{ !inputs.check_access }}
     runs-on: ubuntu-24.04-arm
     permissions: { contents: read, packages: write }
     steps:
@@ -27,76 +33,77 @@ jobs:
 
   deploy:
     needs: build
-    if: ${{ always() && !cancelled() && (needs.build.result == 'success') }}
+    if: ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && (inputs.check_access || needs.build.result == 'success') }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     permissions:
       contents: read
       packages: read
+      id-token: write
     env:
       TAG: ${{ github.sha }}
     steps:
       - name: Check image tag
         run: '[[ "$TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]'
-      - name: Allow SSH for this runner
-        id: ssh
-        if: ${{ vars.EC2_SECURITY_GROUP_ID != '' }}
+      - name: Authenticate the deployment runner
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ fromJSON(vars.JARVIS_SSH).role }}
+          aws-region: ${{ fromJSON(vars.JARVIS_SSH).region }}
+          role-duration-seconds: 900
+          role-session-name: deploy-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Verify access and deploy through private SSH
+        shell: bash
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_DEPLOY_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_DEPLOY_KEY_SECRET }}
-          AWS_DEFAULT_REGION: ${{ vars.EC2_REGION || 'ap-south-1' }}
-          SG_ID: ${{ vars.EC2_SECURITY_GROUP_ID }}
-        run: |
-          RUNNER_IP=$(curl -fsS --max-time 15 https://checkip.amazonaws.com)
-          python3 -c 'import sys,ipaddress; ipaddress.IPv4Address(sys.argv[1])' "$RUNNER_IP"
-          if rule=$(aws ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol tcp --port 22 --cidr "$RUNNER_IP/32" --query 'SecurityGroupRules[0].SecurityGroupRuleId' --output text 2>ssh-error.txt); then
-            echo "rule_id=$rule" >> "$GITHUB_OUTPUT"
-          elif ! grep -q 'InvalidPermission.Duplicate' ssh-error.txt; then
-            cat ssh-error.txt >&2
-            exit 1
-          fi
-      - name: Deploy exact image and check readiness
-        uses: appleboy/ssh-action@v1
-        env:
+          CHECK_ONLY: ${{ inputs.check_access || false }}
+          DEPLOY_KEY: ${{ secrets.EC2_SSH_KEY }}
+          TARGET_KEY: ${{ fromJSON(vars.JARVIS_SSH).hostKey }}
+          TARGET_IP: ${{ fromJSON(vars.JARVIS_SSH).ip }}
+          ENDPOINT: ${{ fromJSON(vars.JARVIS_SSH).endpoint }}
+          ENDPOINT_DNS: ${{ fromJSON(vars.JARVIS_SSH).dns }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_USER: ${{ github.actor }}
-          IMAGE_NAME: ${{ env.IMAGE }}
-          IMAGE_TAG: ${{ env.TAG }}
-        with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ec2-user
-          key: ${{ secrets.EC2_SSH_KEY }}
-          fingerprint: ${{ secrets.EC2_HOST_FINGERPRINT }}
-          envs: IMAGE_TAG,IMAGE_NAME,GHCR_USER,GHCR_TOKEN
-          command_timeout: 10m
-          script: |
-            set -eu
-            cd /opt/paas
-            export DOCKER_CONFIG
-            DOCKER_CONFIG=$(mktemp -d)
-            trap 'rm -rf "$DOCKER_CONFIG"' EXIT
-            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
-            docker pull "$IMAGE_NAME:$IMAGE_TAG"
-            docker tag "$IMAGE_NAME:$IMAGE_TAG" "$IMAGE_NAME:latest"
-            docker compose up -d --no-deps --pull never --wait --wait-timeout 150 webpulse
-            cid=$(docker compose ps -q webpulse)
-            test -n "$cid"
-            test "$(docker inspect -f '{{.Image}}' "$cid")" = "$(docker image inspect -f '{{.Id}}' "$IMAGE_NAME:$IMAGE_TAG")"
-            docker exec "$cid" node -e "fetch('http://127.0.0.1:3005/api/health',{signal:AbortSignal.timeout(8000)}).then(r=>{if(!r.ok)process.exit(1)})"
-      - name: Remove only the rule added by this run
-        if: ${{ always() && steps.ssh.outputs.rule_id != '' }}
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_DEPLOY_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_DEPLOY_KEY_SECRET }}
-          AWS_DEFAULT_REGION: ${{ vars.EC2_REGION || 'ap-south-1' }}
-          SG_ID: ${{ vars.EC2_SECURITY_GROUP_ID }}
-          RULE_ID: ${{ steps.ssh.outputs.rule_id }}
-        run: aws ec2 revoke-security-group-ingress --group-id "$SG_ID" --security-group-rule-ids "$RULE_ID"
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$work/key"
+          unset DEPLOY_KEY
+          printf 'jarvis-target %s\n' "$TARGET_KEY" > "$work/hosts"
+          opts=(-F /dev/null -i "$work/key" -o IdentitiesOnly=yes -o BatchMode=yes
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$work/hosts"
+            -o HostKeyAlias=jarvis-target -o ConnectTimeout=25 -o ServerAliveInterval=30
+            -o 'ProxyCommand=aws ec2-instance-connect open-tunnel --instance-connect-endpoint-id "$ENDPOINT" --instance-connect-endpoint-dns-name "$ENDPOINT_DNS" --private-ip-address "$TARGET_IP" --remote-port 22 --max-tunnel-duration 900')
+          target=ec2-user@jarvis-target
+          ssh "${opts[@]}" "$target" 'set -eu; cd /opt/paas; docker compose config -q; docker compose config --services | grep -Fx webpulse'
+          if [[ "$CHECK_ONLY" == true ]]; then
+            echo 'Verified authenticated private SSH and Compose service'
+            exit 0
+          fi
+          {
+            printf 'export TAG=%q IMAGE=%q IMAGE_TAG=%q IMAGE_NAME=%q GHCR_USER=%q GHCR_TOKEN=%q\n' "$TAG" "$IMAGE" "$TAG" "$IMAGE" "$GHCR_USER" "$GHCR_TOKEN"
+            cat <<'REMOTE'
+          set -eu
+          cd /opt/paas
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+          docker pull "$IMAGE_NAME:$IMAGE_TAG"
+          docker tag "$IMAGE_NAME:$IMAGE_TAG" "$IMAGE_NAME:latest"
+          docker compose up -d --no-deps --pull never --wait --wait-timeout 150 webpulse
+          cid=$(docker compose ps -q webpulse)
+          test -n "$cid"
+          test "$(docker inspect -f '{{.Image}}' "$cid")" = "$(docker image inspect -f '{{.Id}}' "$IMAGE_NAME:$IMAGE_TAG")"
+          docker exec "$cid" node -e "fetch('http://127.0.0.1:3005/api/health',{signal:AbortSignal.timeout(8000)}).then(r=>{if(!r.ok)process.exit(1)})"
+          REMOTE
+          } | ssh "${opts[@]}" "$target" 'bash -se'
 
   report:
     name: Report deployment to Jarvis
     needs: [build, deploy]
-    if: ${{ always() && !cancelled() && github.ref == 'refs/heads/main' }}
+    if: ${{ always() && !cancelled() && !inputs.check_access && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04-arm
     permissions: {}
     timeout-minutes: 3
